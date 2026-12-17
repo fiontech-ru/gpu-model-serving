@@ -1,0 +1,92 @@
+---
+- name: Подготовить Python и проверить оборудование до изменения системы
+  ansible.builtin.import_playbook: playbook.yml
+
+- name: Подготовить гостевую ОС для запуска контейнеров с GPU
+  hosts: gpu_servers
+  gather_facts: false
+  become: true
+  vars_files:
+    - vars/main.yml
+    - vars/provisioning.yml
+    - vars/serving.yml
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    NEEDRESTART_MODE: l
+    DOCKER_CONTEXT: default
+  module_defaults:
+    ansible.builtin.apt:
+      state: present
+      fail_on_autoremove: true
+      lock_timeout: 120
+      policy_rc_d: 101
+  pre_tasks:
+    - name: Проверить режим запуска и наличие результатов аудита
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - gpu_report is defined
+          - gpu_report.nvidia_pci | length > 0 or gpu_checks.nvidia_smi.ok
+        fail_msg: Для аудита без изменений использовать playbook.yml --check. Для установки выполнить provision.yml без --check.
+
+    - name: Определить пользователя SSH до повышения привилегий
+      ansible.builtin.command: id -un
+      become: false
+      changed_when: false
+      register: gpu_login
+
+    - name: Получить имена установленных пакетов из аудита
+      ansible.builtin.set_fact:
+        gpu_installed_packages: >-
+          {{ gpu_packages.stdout_lines | select('match', '^installed ')
+             | map('split') | map(attribute=1) | map('split', ':') | map('first') | list }}
+
+  roles:
+    - nvidia_driver
+    - docker_engine
+    - nvidia_container_toolkit
+
+  post_tasks:
+    - name: Проверить доступ пользователя SSH к локальному Docker Engine
+      ansible.builtin.command: docker --host unix:///var/run/docker.sock ps --quiet
+      become: false
+      register: gpu_docker_access
+      failed_when: false
+      changed_when: false
+
+    - name: Настроить доступ к Docker только по явному разрешению
+      when: gpu_docker_access.rc != 0
+      block:
+        - name: Проверить разрешение на добавление в группу docker
+          ansible.builtin.assert:
+            that:
+              - gpu_grant_docker_access | bool
+              - gpu_login.stdout != 'root'
+            fail_msg: >-
+              У пользователя {{ gpu_login.stdout }} нет доступа к Docker.
+              {{ gpu_docker_access.stderr }} Проверить сокет и права.
+              Для предоставления прав уровня root через группу docker указать -e gpu_grant_docker_access=true.
+
+        - name: Добавить пользователя SSH в группу docker без изменения остальных групп
+          ansible.builtin.user:
+            name: "{{ gpu_login.stdout }}"
+            groups: docker
+            append: true
+
+        - name: Обновить SSH-сеанс для применения членства в группе
+          ansible.builtin.meta: reset_connection
+
+    - name: Проверить готовность Docker и CUDA от имени пользователя SSH
+      become: false
+      environment: "{{ gpu_stack_env }}"
+      block:
+        - name: Проверить доступ к Docker Engine и Compose
+          ansible.builtin.command:
+            argv: "{{ item }}"
+          changed_when: false
+          loop:
+            - [docker, --host, unix:///var/run/docker.sock, ps, --quiet]
+            - [docker, compose, version, --short]
+
+        - name: Проверить выполнение вычислений в том же образе, что и модели
+          ansible.builtin.import_tasks: tasks/cuda.yml

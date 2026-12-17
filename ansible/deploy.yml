@@ -1,0 +1,126 @@
+---
+- name: Развернуть три сервиса vLLM на подготовленном GPU-сервере
+  hosts: gpu_servers
+  become: false
+  vars_files:
+    - vars/main.yml
+    - vars/serving.yml
+  environment: "{{ gpu_stack_env }}"
+  tasks:
+    - name: Проверить параметры стенда
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - ansible_facts.distribution == gpu_target_os
+          - ansible_facts.distribution_version == gpu_target_release or ansible_facts.distribution_version.startswith(gpu_target_release ~ '.')
+          - ansible_facts.architecture == gpu_target_arch
+          - gpu_models.keys() | list | sort == ['embedder', 'generation', 'reranker']
+          - gpu_service_ports.keys() | list | sort == gpu_models.keys() | list | sort
+          - gpu_service_ports.values() | list | unique | length == 3
+          - gpu_start_timeout | int > 0
+        fail_msg: Проверить ОС, параметры моделей и порты. Развёртывание требует запуска без --check.
+
+    - name: Проверить наличие Docker Compose
+      ansible.builtin.command: docker compose version
+      changed_when: false
+
+    - name: Проверить владельца проекта и порты до внесения изменений
+      ansible.builtin.script:
+        cmd: files/stack_state.py {{ gpu_stack_dir | quote }}
+        executable: /usr/bin/python3
+      environment:
+        SERVICE_PORTS: "{{ gpu_service_ports | to_json }}"
+      register: gpu_before
+      changed_when: false
+
+    - name: Исключить обновление конфигурации при проверке повторного запуска
+      when: gpu_expect_unchanged | bool
+      block:
+        - name: Получить контрольную сумму действующего файла Compose
+          ansible.builtin.stat:
+            path: "{{ gpu_stack_dir }}/compose.yaml"
+            checksum_algorithm: sha256
+          register: gpu_installed
+
+        - name: Подтвердить исходную конфигурацию и готовность сервисов
+          ansible.builtin.assert:
+            that:
+              - gpu_installed.stat.checksum | default('') == (lookup('ansible.builtin.template', 'compose.yaml.j2') | hash('sha256'))
+              - (gpu_before.stdout | from_json).get(item, [])[3:] == ['running', 'healthy']
+            fail_msg: Требуются три исправных сервиса и неизменная конфигурация. Сначала выполнить обычное развёртывание.
+          loop: [generation, embedder, reranker]
+
+    - name: Проверить наличие curl для запросов к API
+      ansible.builtin.stat:
+        path: /usr/bin/curl
+      register: gpu_curl
+
+    - name: Установить curl для запросов к API при отсутствии
+      become: true
+      ansible.builtin.apt:
+        name: curl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: not gpu_curl.stat.exists
+
+    - name: Проверить выполнение вычислений в образе vLLM
+      ansible.builtin.import_tasks: tasks/cuda.yml
+
+    - name: Создать каталог проекта
+      ansible.builtin.file:
+        path: "{{ gpu_stack_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Проверить Compose и записать конфигурацию
+      ansible.builtin.template:
+        src: compose.yaml.j2
+        dest: "{{ gpu_stack_dir }}/compose.yaml"
+        validate: docker compose -f %s config --quiet
+        mode: "0600"
+      register: gpu_config
+
+    - name: Запустить модели в заданном порядке
+      block:
+        - name: Дождаться готовности каждого сервиса
+          ansible.builtin.include_tasks: start-service.yml
+          loop: [generation, embedder, reranker]
+          loop_control:
+            loop_var: gpu_service
+      rescue:
+        - name: Получить последние сообщения сервиса
+          ansible.builtin.command:
+            chdir: "{{ gpu_stack_dir }}"
+            cmd: docker compose -f compose.yaml logs --no-color --tail 40
+          changed_when: false
+          register: gpu_logs
+          failed_when: false
+
+        - name: Прервать запуск при ошибке
+          ansible.builtin.fail:
+            msg: "{{ ansible_failed_result.stderr | default('Ошибка запуска') }}\n{{ gpu_logs.stdout }}"
+
+    - name: Снять итоговое состояние контейнеров
+      ansible.builtin.script:
+        cmd: files/stack_state.py {{ gpu_stack_dir | quote }}
+        executable: /usr/bin/python3
+      environment:
+        SERVICE_PORTS: "{{ gpu_service_ports | to_json }}"
+      register: gpu_after
+      changed_when: false
+
+    - name: Подтвердить одновременную готовность всех сервисов
+      ansible.builtin.assert:
+        that:
+          - (gpu_after.stdout | from_json).get(item, [])[3:] == ['running', 'healthy']
+        fail_msg: "{{ gpu_after.stdout }}"
+      loop: [generation, embedder, reranker]
+
+    - name: Исключить пересоздание или перезапуск при повторном применении
+      ansible.builtin.assert:
+        that:
+          - not gpu_config.changed
+          - (gpu_before.stdout | from_json) == (gpu_after.stdout | from_json)
+        fail_msg: "До {{ gpu_before.stdout }}. После {{ gpu_after.stdout }}."
+      when: gpu_expect_unchanged | bool

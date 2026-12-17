@@ -1,0 +1,5 @@
+---
+- name: Проверить изоляцию и восстановление сервисов
+  ansible.builtin.import_playbook: verify.yml
+  vars:
+    gpu_test_mode: reliability

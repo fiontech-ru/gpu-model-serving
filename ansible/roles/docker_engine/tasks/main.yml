@@ -1,0 +1,61 @@
+---
+- name: Проверить наличие Docker Engine и клиента
+  ansible.builtin.shell: command -v dockerd && command -v docker
+  register: docker_engine_binaries
+  failed_when: false
+  changed_when: false
+
+- name: Установить Docker Engine из официального репозитория Docker
+  when: docker_engine_binaries.rc != 0
+  block:
+    - name: Исключить замену существующей установки и конфликтующих пакетов
+      vars:
+        conflicts: >-
+          {{ gpu_installed_packages | intersect(['docker.io', 'docker-ce', 'docker-compose', 'docker-compose-v2',
+             'docker-doc', 'podman-docker', 'containerd', 'runc']) }}
+      ansible.builtin.assert:
+        that:
+          - gpu_install_docker | bool
+          - conflicts | length == 0
+        fail_msg: >-
+          Docker Engine недоступен. Проверить gpu_install_docker и конфликтующие пакеты {{ conflicts | join(', ') }}.
+          Автоматическое удаление пакетов отключено.
+
+    - name: Подключить репозиторий Docker
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/apt-source.yml"
+      vars:
+        repo_host: download.docker.com
+        repo_key_url: https://download.docker.com/linux/ubuntu/gpg
+        repo_name: docker
+        repo_source: "https://download.docker.com/linux/ubuntu {{ ansible_facts.distribution_release }} stable"
+
+    - name: Установить Docker CE с плагинами без запуска до настройки GPU
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        update_cache: true
+
+- name: Проверить доступность плагина Docker Compose
+  ansible.builtin.command: docker compose version --short
+  register: docker_engine_compose
+  failed_when: false
+  changed_when: false
+
+- name: Добавить Compose к установленному Docker
+  when: docker_engine_compose.rc != 0
+  block:
+    - name: Проверить источник установленного Docker
+      ansible.builtin.assert:
+        that:
+          - gpu_install_docker | bool
+          - "'docker.io' in gpu_installed_packages or 'docker-ce' in gpu_installed_packages"
+        fail_msg: Плагин Compose отсутствует. Проверить источник Docker и разрешение gpu_install_docker.
+
+    - name: Установить плагин из соответствующего репозитория
+      ansible.builtin.apt:
+        name: "{{ 'docker-compose-v2' if 'docker.io' in gpu_installed_packages else 'docker-compose-plugin' }}"
+        update_cache: true

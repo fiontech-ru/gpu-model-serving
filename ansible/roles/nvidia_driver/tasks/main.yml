@@ -1,0 +1,138 @@
+---
+- name: Проверить состояние незавершённой установки драйвера
+  ansible.builtin.stat:
+    path: /run/gpu-model-serving-driver-pending
+  register: nvidia_driver_pending
+
+- name: Установить драйвер только при отсутствии работающего драйвера
+  when:
+    - not nvidia_driver_pending.stat.exists
+    - not (gpu_checks.nvidia_smi.ok and ',' in gpu_checks.nvidia_smi.result)
+  block:
+    - name: Найти признаки существующего драйвера вне пакетного менеджера
+      ansible.builtin.shell: |
+        if command -v nvidia-smi || command -v nvidia-uninstall ||
+           test -e /proc/driver/nvidia/version || modinfo -n nvidia 2>/dev/null; then
+          echo present
+        fi
+      register: nvidia_driver_files
+      changed_when: false
+
+    - name: Исключить автоматическую замену неисправного драйвера
+      vars:
+        driver_packages: >-
+          {{ gpu_installed_packages | select('match', '^(nvidia-(driver|headless|dkms|utils|kernel-common)|linux-modules-nvidia)-') | list }}
+      ansible.builtin.assert:
+        that:
+          - driver_packages | length == 0
+          - nvidia_driver_files.stdout | length == 0
+        fail_msg: >-
+          Обнаружен установленный драйвер или его компоненты. Пакеты {{ driver_packages | join(', ') }}.
+          Результат nvidia-smi {{ gpu_checks.nvidia_smi.result }}.
+          Проверить модули ядра, Secure Boot и необходимость перезагрузки. Переустановка отменена.
+
+    - name: Проверить разрешение и наличие NVIDIA на шине PCI
+      ansible.builtin.assert:
+        that:
+          - gpu_install_driver | bool
+          - gpu_report.nvidia_pci | length > 0
+        fail_msg: Требуется доступная NVIDIA GPU и gpu_install_driver=true.
+
+    - name: Установить инструмент выбора совместимого драйвера Ubuntu
+      ansible.builtin.apt:
+        name: ubuntu-drivers-common
+        update_cache: true
+
+    - name: Получить список драйверов для вычислений
+      ansible.builtin.command: ubuntu-drivers list --gpgpu
+      register: nvidia_driver_candidates
+      changed_when: false
+      failed_when: nvidia_driver_candidates.rc != 0 or 'nvidia-driver-' not in nvidia_driver_candidates.stdout
+
+    - name: Установить рекомендуемый Ubuntu драйвер для вычислений
+      ansible.builtin.command: ubuntu-drivers install --gpgpu
+      changed_when: true
+
+    - name: Отметить установку до успешной проверки или перезагрузки
+      ansible.builtin.copy:
+        content: "pending\n"
+        dest: /run/gpu-model-serving-driver-pending
+        mode: "0600"
+
+- name: Проверить наличие nvidia-smi после установки драйвера
+  ansible.builtin.command: which nvidia-smi
+  changed_when: false
+  failed_when: false
+  register: nvidia_driver_smi
+
+- name: Добавить утилиты для фактически установленной ветки драйвера
+  when:
+    - nvidia_driver_smi.rc != 0
+    - gpu_install_driver | bool
+  block:
+    - name: Получить версии пакетов драйвера после установки
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, "-f=${db:Status-Status} ${Package}\\n", "nvidia-*"]
+        expand_argument_vars: false
+      register: nvidia_driver_packages
+      changed_when: false
+
+    - name: Определить ветку NVIDIA без суффикса модуля ядра
+      ansible.builtin.set_fact:
+        nvidia_driver_branches: >-
+          {{ nvidia_driver_packages.stdout_lines
+             | select('match', '^installed nvidia-(driver|headless|headless-no-dkms|kernel-common|dkms)-[0-9]+(-server)?(-open)?$')
+             | map('regex_replace', '^installed nvidia-(driver|headless-no-dkms|headless|kernel-common|dkms)-', '')
+             | map('regex_replace', '-open$', '') | unique | list }}
+
+    - name: Исключить установку утилит для другой ветки
+      ansible.builtin.assert:
+        that: nvidia_driver_branches | length == 1
+        fail_msg: "Не удалось однозначно выбрать пакет nvidia-utils. Обнаружены ветки {{ nvidia_driver_branches }}."
+
+    - name: Установить пакет с nvidia-smi для выбранной ветки
+      ansible.builtin.apt:
+        name: "nvidia-utils-{{ nvidia_driver_branches[0] }}"
+
+- name: Проверить работу установленного драйвера
+  ansible.builtin.command: nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+  changed_when: false
+  failed_when: false
+  register: nvidia_driver_probe
+
+- name: Проверить маркер установки в текущей загрузке ОС
+  ansible.builtin.stat:
+    path: /run/gpu-model-serving-driver-pending
+  register: nvidia_driver_installed
+
+- name: Проверить запрос на перезагрузку от Ubuntu
+  ansible.builtin.stat:
+    path: /run/reboot-required
+  register: nvidia_driver_reboot_required
+
+- name: Завершить установку после перезагрузки гостевой ОС
+  when:
+    - nvidia_driver_installed.stat.exists
+    - nvidia_driver_reboot_required.stat.exists or nvidia_driver_probe.rc != 0 or ',' not in nvidia_driver_probe.stdout
+  block:
+    - name: Проверить разрешение на перезагрузку
+      ansible.builtin.assert:
+        that: gpu_allow_reboot | bool
+        fail_msg: Драйвер установлен. Для перезагрузки гостевой ОС повторить provision.yml с -e gpu_allow_reboot=true.
+
+    - name: Перезагрузить гостевую ОС и дождаться восстановления SSH
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+        post_reboot_delay: 5
+
+- name: Подтвердить доступ к GPU через драйвер NVIDIA
+  ansible.builtin.command: nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+  register: nvidia_driver_ready
+  changed_when: false
+  failed_when: nvidia_driver_ready.rc != 0 or ',' not in nvidia_driver_ready.stdout
+
+- name: Снять маркер завершённой установки
+  ansible.builtin.file:
+    path: /run/gpu-model-serving-driver-pending
+    state: absent
+  when: nvidia_driver_installed.stat.exists

@@ -1,0 +1,92 @@
+---
+- name: Проверить API моделей на GPU-сервере
+  hosts: gpu_servers
+  become: false
+  vars_files:
+    - vars/main.yml
+    - vars/serving.yml
+  vars:
+    gpu_mode: "{{ gpu_test_mode | default('verify') }}"
+  environment: "{{ gpu_stack_env }}"
+  tasks:
+    - name: Проверить разрешение на остановку сервисов
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - gpu_mode in ['verify', 'reliability']
+          - gpu_mode == 'verify' or allow_disruptive_tests | bool
+        fail_msg: Для остановки сервисов требуется -e allow_disruptive_tests=true. Не использовать --check.
+
+    - name: Проверить наличие curl
+      ansible.builtin.stat:
+        path: /usr/bin/curl
+      register: gpu_curl
+      failed_when: not gpu_curl.stat.executable | default(false)
+
+    - name: Получить контрольную сумму Compose
+      ansible.builtin.stat:
+        path: "{{ gpu_stack_dir }}/compose.yaml"
+        checksum_algorithm: sha256
+      register: gpu_compose
+
+    - name: Исключить запуск с другой конфигурацией
+      ansible.builtin.assert:
+        that:
+          - gpu_compose.stat.checksum | default('') == (lookup('ansible.builtin.template', 'compose.yaml.j2') | hash('sha256'))
+        fail_msg: Файл Compose отсутствует или отличается от шаблона. Проверить параметры и выполнить deploy.yml.
+
+    - name: Проверить принадлежность контейнеров проекту
+      ansible.builtin.script:
+        cmd: files/stack_state.py {{ gpu_stack_dir | quote }}
+        executable: /usr/bin/python3
+      environment:
+        SERVICE_PORTS: "{{ gpu_service_ports | to_json }}"
+      changed_when: false
+      register: gpu_instances
+
+    - name: Проверить число контейнеров
+      ansible.builtin.assert:
+        that:
+          - gpu_instances.stdout | from_json | length == 3
+
+    - name: Создать каталог для результатов на сервере
+      ansible.builtin.tempfile:
+        state: directory
+        path: "{{ gpu_stack_dir }}"
+        prefix: "{{ gpu_mode }}-{{ ansible_facts.date_time.iso8601_basic_short }}-"
+      register: gpu_run
+
+    - name: Проверить API и получить отчёт
+      block:
+        - name: Отправить запросы через loopback гостевой ОС
+          ansible.builtin.script:
+            cmd: files/test-models.sh {{ gpu_stack_dir | quote }} {{ gpu_run.path | quote }} {{ gpu_mode }}
+            executable: /bin/bash
+          environment:
+            ALLOW_DISRUPTIVE_TESTS: "{{ (allow_disruptive_tests | bool) | ternary('true', 'false') }}"
+            START_TIMEOUT: "{{ gpu_start_timeout }}"
+            EXPECTED_IMAGE: "{{ gpu_image }}"
+            GEN_PORT: "{{ gpu_service_ports.generation }}"
+            EMB_PORT: "{{ gpu_service_ports.embedder }}"
+            RANK_PORT: "{{ gpu_service_ports.reranker }}"
+            GEN_MODEL: "{{ gpu_models.generation.model }}"
+            EMB_MODEL: "{{ gpu_models.embedder.model }}"
+            RANK_MODEL: "{{ gpu_models.reranker.model }}"
+          register: gpu_result
+          changed_when: gpu_mode == 'reliability'
+
+        - name: Показать итог
+          ansible.builtin.debug:
+            msg: "{{ gpu_result.stdout_lines[-8:] }}"
+      always:
+        - name: Сохранить отчёт на управляющем узле
+          ansible.builtin.fetch:
+            src: "{{ gpu_run.path }}/report.log"
+            dest: "{{ gpu_report_dir }}/{{ inventory_hostname }}-{{ gpu_run.path | basename }}/report.log"
+            flat: true
+
+        - name: Сохранить параметры запуска рядом с отчётом
+          ansible.builtin.fetch:
+            src: "{{ gpu_stack_dir }}/compose.yaml"
+            dest: "{{ gpu_report_dir }}/{{ inventory_hostname }}-{{ gpu_run.path | basename }}/compose.yaml"
+            flat: true

@@ -1,0 +1,37 @@
+---
+- name: Установить корневые сертификаты для HTTPS
+  ansible.builtin.apt:
+    name: ca-certificates
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Найти существующее описание репозитория APT
+  ansible.builtin.find:
+    paths: /etc/apt
+    recurse: true
+    patterns: ["*.list", "*.sources"]
+    contains: "^(deb |URIs:).*{{ repo_host | regex_escape }}"
+  register: repo_existing
+
+- name: Добавить отсутствующий репозиторий с отдельным ключом
+  when: repo_existing.matched == 0
+  block:
+    - name: Создать каталог ключей APT
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Получить открытый ключ из репозитория поставщика
+      ansible.builtin.get_url:
+        url: "{{ repo_key_url }}"
+        dest: "/etc/apt/keyrings/gpu-{{ repo_name }}.asc"
+        mode: "0644"
+        force: false
+
+    - name: Подключить репозиторий только для amd64
+      ansible.builtin.copy:
+        dest: "/etc/apt/sources.list.d/gpu-{{ repo_name }}.list"
+        content: "deb [arch=amd64 signed-by=/etc/apt/keyrings/gpu-{{ repo_name }}.asc] {{ repo_source }}\n"
+        mode: "0644"
+        force: false

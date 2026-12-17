@@ -1,0 +1,167 @@
+---
+- name: Проверить наличие инструментов NVIDIA Container Toolkit
+  ansible.builtin.command: "{{ item }} --version"
+  loop: [nvidia-ctk, nvidia-container-runtime]
+  register: nvidia_container_toolkit_tools
+  changed_when: false
+  failed_when: false
+
+- name: Установить отсутствующий NVIDIA Container Toolkit
+  when: nvidia_container_toolkit_tools.results | rejectattr('rc', 'equalto', 0) | list | length > 0
+  block:
+    - name: Проверить разрешение на установку Toolkit
+      ansible.builtin.assert:
+        that: gpu_install_container_toolkit | bool
+        fail_msg: Требуется NVIDIA Container Toolkit. Проверить gpu_install_container_toolkit.
+
+    - name: Подключить стабильный репозиторий NVIDIA
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/apt-source.yml"
+      vars:
+        repo_host: nvidia.github.io/libnvidia-container
+        repo_name: nvidia-container-toolkit
+        repo_key_url: https://nvidia.github.io/libnvidia-container/gpgkey
+        repo_source: https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /
+
+    - name: Установить NVIDIA Container Toolkit
+      ansible.builtin.apt:
+        name: nvidia-container-toolkit
+        update_cache: true
+
+    - name: Проверить версии установленных инструментов NVIDIA
+      ansible.builtin.command: "{{ item }} --version"
+      loop: [nvidia-ctk, nvidia-container-runtime]
+      changed_when: false
+
+- name: Получить состояние служб до изменения конфигурации
+  ansible.builtin.service_facts:
+
+- name: Проверить состояние Docker и исключить сбой systemd
+  vars:
+    service: "{{ ansible_facts.services['docker.service'] | default({}) }}"
+  ansible.builtin.assert:
+    that:
+      - service.state | default('') in ['active', 'running', 'inactive', 'stopped']
+      - service.status | default('') not in ['failed', 'masked', 'not-found']
+    fail_msg: Проверить docker.service и журнал systemd. Настройка NVIDIA Runtime остановлена.
+
+- name: Определить необходимость перезапуска работающего Docker
+  ansible.builtin.set_fact:
+    nvidia_container_toolkit_active: "{{ ansible_facts.services['docker.service'].state in ['active', 'running'] }}"
+
+- name: Получить список активных сред выполнения контейнеров
+  ansible.builtin.command:
+    argv: [docker, info, --format, "{% raw %}{{json .Runtimes}}{% endraw %}"]
+  register: nvidia_container_toolkit_runtimes
+  changed_when: false
+  when: nvidia_container_toolkit_active
+
+- name: Настроить NVIDIA Runtime при отсутствии в Docker
+  when: >-
+    not nvidia_container_toolkit_active or
+    'nvidia' not in (nvidia_container_toolkit_runtimes.stdout | from_json)
+  block:
+    - name: Проверить разрешение на перезапуск работающего Docker до изменения файла
+      ansible.builtin.assert:
+        that: not nvidia_container_toolkit_active or gpu_allow_docker_restart | bool
+        fail_msg: Для регистрации NVIDIA Runtime требуется перезапуск Docker. В окно обслуживания указать -e gpu_allow_docker_restart=true.
+
+    - name: Проверить конфигурацию Docker
+      ansible.builtin.stat:
+        path: /etc/docker/daemon.json
+      register: nvidia_container_toolkit_config
+
+    - name: Исключить запись поверх ссылки или специального файла
+      ansible.builtin.assert:
+        that: not nvidia_container_toolkit_config.stat.exists or nvidia_container_toolkit_config.stat.isreg
+
+    - name: Подготовить каталог конфигурации Docker
+      ansible.builtin.file:
+        path: /etc/docker
+        state: directory
+        mode: "0755"
+      when: not nvidia_container_toolkit_config.stat.exists
+
+    - name: Подготовить временный каталог для проверки конфигурации
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: gpu-docker-
+      register: nvidia_container_toolkit_temp
+      changed_when: false
+
+    - name: Применить изменения через проверенную копию daemon.json
+      vars:
+        candidate: "{{ nvidia_container_toolkit_temp.path }}/daemon.json"
+      block:
+        - name: Скопировать текущую конфигурацию для изменения
+          ansible.builtin.copy:
+            src: /etc/docker/daemon.json
+            dest: "{{ candidate }}"
+            remote_src: true
+            mode: "0600"
+          when: nvidia_container_toolkit_config.stat.exists
+          changed_when: false
+
+        - name: Добавить NVIDIA Runtime в рабочую копию
+          ansible.builtin.command:
+            argv: [nvidia-ctk, runtime, configure, --runtime=docker, "--config={{ candidate }}"]
+          changed_when: false
+
+        - name: Исключить потерю существующих настроек Docker и других runtime
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -c
+              - |
+                import json, sys
+                from pathlib import Path
+
+                current, proposed = map(Path, sys.argv[1:])
+                old = json.loads(current.read_text()) if current.exists() else {}
+                new = json.loads(proposed.read_text())
+                if not new.get("runtimes", {}).get("nvidia"):
+                    sys.exit("NVIDIA runtime is missing")
+                for config in (old, new):
+                    runtimes = config.get("runtimes", {})
+                    runtimes.pop("nvidia", None)
+                    if not runtimes:
+                        config.pop("runtimes", None)
+                if old != new:
+                    sys.exit("Unrelated Docker settings changed. Original file preserved.")
+              - /etc/docker/daemon.json
+              - "{{ candidate }}"
+          changed_when: false
+
+        - name: Проверить конфигурацию и сохранить резервную копию при замене
+          ansible.builtin.copy:
+            src: "{{ candidate }}"
+            dest: /etc/docker/daemon.json
+            remote_src: true
+            mode: "{{ nvidia_container_toolkit_config.stat.mode | default('0644') }}"
+            backup: true
+            validate: dockerd --validate --config-file=%s
+          diff: false
+      always:
+        - name: Удалить рабочую копию конфигурации
+          ansible.builtin.file:
+            path: "{{ nvidia_container_toolkit_temp.path }}"
+            state: absent
+          changed_when: false
+
+    - name: Перезапустить Docker после регистрации NVIDIA Runtime
+      ansible.builtin.systemd_service:
+        name: docker
+        state: restarted
+      when: nvidia_container_toolkit_active
+
+- name: Запустить Docker и включить автозапуск
+  ansible.builtin.systemd_service:
+    name: docker
+    enabled: true
+    state: started
+
+- name: Подтвердить регистрацию NVIDIA Runtime
+  ansible.builtin.command:
+    argv: [docker, info, --format, "{% raw %}{{json .Runtimes}}{% endraw %}"]
+  changed_when: false
+  register: nvidia_container_toolkit_result
+  failed_when: nvidia_container_toolkit_result.rc != 0 or 'nvidia' not in (nvidia_container_toolkit_result.stdout | from_json)

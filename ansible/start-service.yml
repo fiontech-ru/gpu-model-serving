@@ -1,0 +1,20 @@
+---
+- name: "Запустить сервис и дождаться статуса healthy для {{ gpu_service }}"
+  ansible.builtin.command:
+    chdir: "{{ gpu_stack_dir }}"
+    argv:
+      - docker
+      - compose
+      - --ansi
+      - never
+      - -f
+      - compose.yaml
+      - up
+      - -d
+      - --no-deps
+      - --wait
+      - --wait-timeout
+      - "{{ gpu_start_timeout }}"
+      - "{{ gpu_service }}"
+  register: gpu_up
+  changed_when: (gpu_up.stderr_lines + gpu_up.stdout_lines) | select('search', '(?i) (created|recreated|started) *$') | list | length > 0

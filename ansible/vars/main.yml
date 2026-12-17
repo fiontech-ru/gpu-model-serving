@@ -1,0 +1,30 @@
+---
+# Docker Desktop монтирует .ssh/config проекта только для чтения.
+# В inventory.ini остаётся SSH-псевдоним из секции Host.
+ansible_ssh_common_args: "-F /run/ssh_config"
+
+gpu_target_os: Ubuntu
+gpu_target_release: "24.04"
+gpu_target_arch: x86_64
+
+# Профиль исходного стенда после исправления конфигурации vCPU.
+# Минимальные требования зависят от сборки vLLM и её библиотек.
+gpu_required_cpu_flags:
+  - sse4_1
+  - sse4_2
+  - avx
+  - avx2
+  - fma
+
+gpu_service_ports:
+  generation: 8000
+  embedder: 8001
+  reranker: 8002
+
+# false допускает чистый сервер до установки драйвера и Docker.
+# true требует доступные nvidia-smi, Docker Engine, Compose и nvidia-ctk.
+gpu_require_runtime: false
+
+# Каталог на управляющем узле. Для сохранения смонтируй tests/results с правом записи.
+gpu_save_report: false
+gpu_report_dir: "{{ playbook_dir }}/../tests/results"

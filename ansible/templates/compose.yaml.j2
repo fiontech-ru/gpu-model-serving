@@ -1,0 +1,66 @@
+# Managed by gpu-model-serving/ansible/deploy.yml
+name: gpu-model-serving
+
+x-vllm: &vllm
+  image: {{ gpu_image | to_json }}
+  restart: unless-stopped
+  shm_size: "1gb"
+  volumes:
+    - hf-cache:/root/.cache/huggingface
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: [{{ gpu_device | string | to_json }}]
+            capabilities: [gpu]
+  healthcheck:
+    test:
+      - CMD
+      - python3
+      - -c
+      - "import urllib.request as u, sys; sys.exit(u.urlopen('http://127.0.0.1:8000/health', timeout=4).status != 200)"
+    interval: 5s
+    timeout: 6s
+    retries: 6
+    start_period: {{ gpu_start_timeout | int }}s
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+{% for service, spec in gpu_models.items() %}
+  {{ service }}:
+    <<: *vllm
+    labels:
+      lab.gpu.managed: "ansible-v1"
+      lab.gpu.revision: {{ spec.revision | to_json }}
+    ports:
+      - "127.0.0.1:{{ gpu_service_ports[service] | int }}:8000"
+    command:
+      - {{ spec.model | to_json }}
+      - --revision
+      - {{ spec.revision | to_json }}
+      - --tokenizer-revision
+      - {{ spec.revision | to_json }}
+      - --runner
+      - {{ spec.runner | to_json }}
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --dtype
+      - half
+      - --gpu-memory-utilization
+      - "{{ spec.memory }}"
+      - --max-model-len
+      - "{{ spec.max_len }}"
+      - --max-num-seqs
+      - "4"
+      - --enforce-eager
+{% endfor %}
+
+volumes:
+  hf-cache: {}

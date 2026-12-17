@@ -1,0 +1,34 @@
+# SSH-конфиг конкретного стенда, ключи и записи доверенных хостов
+/.ssh/*
+!/.ssh/config.example
+**/id_ed25519
+**/id_rsa
+*.pem
+*.ppk
+*.key
+known_hosts
+known_hosts.old
+
+# Локальные секреты
+.env
+.env.*
+!.env.example
+.vault_pass
+.vault-password*
+
+# Сырые отчёты и журналы
+/tests/results/*
+!/tests/results/.gitkeep
+*.log
+*.retry
+
+# Локальные файлы Ansible, Python и редакторов
+.ansible/
+.venv/
+__pycache__/
+*.py[cod]
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

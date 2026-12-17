@@ -1,0 +1,227 @@
+---
+- name: Проверить GPU-сервер перед развёртыванием vLLM
+  hosts: gpu_servers
+  become: false
+  gather_facts: false
+  vars_files:
+    - vars/main.yml
+
+  # До установки Python на гостевой ОС работают raw и задачи на контроллере.
+  pre_tasks:
+    - name: Подготовить Python в гостевой ОС
+      tags: [bootstrap]
+      block:
+        - name: Проверить Python и платформу перед установкой
+          ansible.builtin.raw: |
+            set -eu
+            if [ -x /usr/bin/python3 ]; then
+                exec /usr/bin/python3 --version
+            fi
+            . /etc/os-release
+            if [ "$ID" != {{ gpu_target_os | lower | quote }} ] ||
+               [ "$VERSION_ID" != {{ gpu_target_release | quote }} ] ||
+               [ "$(uname -m)" != {{ gpu_target_arch | quote }} ]; then
+                echo "Установка отменена. Обнаружена ОС $ID $VERSION_ID $(uname -m)" >&2
+                exit 1
+            fi
+            command -v apt-get >/dev/null
+            id -u
+            # Код 42 означает, что платформа подходит, но Python ещё не установлен.
+            exit 42
+          register: gpu_python_probe
+          changed_when: false
+          failed_when: gpu_python_probe.rc not in [0, 42]
+          check_mode: false
+
+        - name: Остановить проверку без установки Python в режиме check
+          ansible.builtin.fail:
+            msg: >-
+              На сервере нет /usr/bin/python3. Запусти playbook с --tags bootstrap
+              без --check, затем повтори проверку.
+          when: gpu_python_probe.rc == 42 and ansible_check_mode
+
+        - name: Установить Python 3 из системного репозитория APT
+          ansible.builtin.raw: |
+            set -eu
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get -o APT::Update::Error-Mode=any update
+            apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends --no-remove python3
+            /usr/bin/python3 --version
+          become: "{{ gpu_python_probe.stdout | trim != '0' }}"
+          become_user: root
+          when: gpu_python_probe.rc == 42 and not ansible_check_mode
+          changed_when: true
+
+    - name: Собрать факты после подготовки Python
+      ansible.builtin.setup:
+        gather_subset:
+          - "!all"
+          - hardware
+          - virtual
+
+  tasks:
+    - name: Проверить ОС и архитектуру
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == gpu_target_os
+          - ansible_facts.distribution_version == gpu_target_release or ansible_facts.distribution_version.startswith(gpu_target_release ~ '.')
+          - ansible_facts.architecture == gpu_target_arch
+        fail_msg: >-
+          Ожидается {{ gpu_target_os }} {{ gpu_target_release }} {{ gpu_target_arch }}.
+          Обнаружена {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}
+          {{ ansible_facts.architecture }}.
+
+    # Читаем Linux procfs и sysfs. На чистом сервере может не быть lspci и nvidia-smi.
+    - name: Собрать общие флаги vCPU, NVIDIA PCI, свободное место и TCP-порты
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import json
+            import shutil
+            from pathlib import Path
+
+            flags = [set(line.split(":", 1)[1].split())
+                     for line in Path("/proc/cpuinfo").read_text().splitlines()
+                     if line.partition(":")[0].strip() == "flags"]
+            devices = [p.name for p in Path("/sys/bus/pci/devices").glob("*")
+                       if (p / "vendor").read_text().strip() == "0x10de"
+                       and (p / "class").read_text().startswith("0x03")]
+            ports = set()
+            for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+                if table.exists():
+                    for row in table.read_text().splitlines()[1:]:
+                        fields = row.split()
+                        if fields[3] == "0A":  # TCP_LISTEN
+                            ports.add(int(fields[1].split(":")[1], 16))
+            print(json.dumps({
+                "flags": sorted(set.intersection(*flags)) if flags else [],
+                "nvidia_pci": sorted(devices),
+                "root_free_mib": shutil.disk_usage("/").free // (1024 ** 2),
+                "ports": sorted(ports),
+            }))
+      register: gpu_probe
+      changed_when: false
+      check_mode: false
+
+    - name: Прочитать версии установленных пакетов Docker и NVIDIA
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - -W
+          - '-f=${db:Status-Status} ${binary:Package} ${Version}\n'
+        expand_argument_vars: false
+      register: gpu_packages
+      changed_when: false
+      check_mode: false
+
+    - name: Проверить доступность драйвера и инструментов без запуска контейнеров
+      ansible.builtin.command:
+        argv: "{{ item.argv }}"
+      loop:
+        - name: nvidia_smi
+          argv: [nvidia-smi, "--query-gpu=name,driver_version,memory.total,memory.free", "--format=csv,noheader"]
+        - name: docker_engine
+          argv: [docker, --host, unix:///var/run/docker.sock, version, --format, "{% raw %}{{.Server.Version}}{% endraw %}"]
+        - name: compose
+          argv: [docker, compose, version, --short]
+        - name: toolkit
+          argv: [nvidia-ctk, --version]
+        - name: containers
+          argv: [docker, --host, unix:///var/run/docker.sock, ps, --quiet]
+      loop_control:
+        label: "{{ item.name }}"
+      register: gpu_tools
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Разделить успешные проверки и ошибки доступа
+      ansible.builtin.set_fact:
+        gpu_checks: >-
+          {{ gpu_checks | default({}) | combine({item.item.name: {
+            'ok': item.rc == 0,
+            'result': item.stdout if item.rc == 0 else
+              (item.stderr | default('') | trim or
+               ('Не удалось выполнить ' ~ item.item.argv[0] ~ '. Проверь установку и PATH.'))
+          }}) }}
+      loop: "{{ gpu_tools.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    - name: Сформировать отчёт без SSH-адреса и содержимого inventory
+      vars:
+        gpu_hardware: "{{ gpu_probe.stdout | from_json }}"
+      ansible.builtin.set_fact:
+        gpu_report:
+          host: "{{ inventory_hostname }}"
+          timestamp: "{{ ansible_facts.date_time.iso8601 }}"
+          os: "{{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}"
+          architecture: "{{ ansible_facts.architecture }}"
+          kernel: "{{ ansible_facts.kernel }}"
+          virtualization: "{{ ansible_facts.virtualization_type | default('unknown') }}"
+          vcpus: "{{ ansible_facts.processor_vcpus }}"
+          missing_cpu_flags: "{{ gpu_required_cpu_flags | difference(gpu_hardware.flags) | sort }}"
+          ram_mib: "{{ ansible_facts.memtotal_mb }}"
+          swap_mib: "{{ ansible_facts.swaptotal_mb }}"
+          root_free_mib: "{{ gpu_hardware.root_free_mib }}"
+          nvidia_pci: "{{ gpu_hardware.nvidia_pci }}"
+          listening_service_ports: "{{ gpu_service_ports.values() | list | intersect(gpu_hardware.ports) | sort }}"
+          packages: >-
+            {{ gpu_packages.stdout_lines
+               | select('match', '^installed (docker|containerd|runc|nvidia-|libnvidia-|podman)')
+               | list }}
+          checks: "{{ gpu_checks }}"
+
+    - name: Показать результаты аудита
+      ansible.builtin.debug:
+        var: gpu_report
+
+    - name: Сохранить отчёт на управляющем узле
+      when: gpu_save_report | bool and not ansible_check_mode
+      delegate_to: localhost
+      vars:
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      block:
+        - name: Подготовить каталог для отчётов
+          ansible.builtin.file:
+            path: "{{ gpu_report_dir }}"
+            state: directory
+            mode: "0700"
+
+        - name: Записать JSON до проверки критериев совместимости
+          ansible.builtin.copy:
+            dest: "{{ gpu_report_dir }}/{{ inventory_hostname }}-{{ ansible_facts.date_time.iso8601_basic_short }}.json"
+            content: "{{ gpu_report | to_nice_json }}\n"
+            mode: "0600"
+
+    - name: Проверить общий набор инструкций vCPU
+      ansible.builtin.assert:
+        that:
+          - gpu_report.missing_cpu_flags | length == 0
+        fail_msg: >-
+          Недоступны инструкции {{ gpu_report.missing_cpu_flags | join(', ') }}.
+          Для виртуальной машины запроси проверку профиля vCPU у администратора гипервизора.
+        quiet: true
+
+    - name: Подтвердить наличие GPU по PCI или ответу драйвера
+      ansible.builtin.assert:
+        that:
+          - gpu_report.nvidia_pci | length > 0 or (gpu_checks.nvidia_smi.ok and ',' in gpu_checks.nvidia_smi.result)
+        fail_msg: >-
+          NVIDIA GPU не обнаружена через PCI и nvidia-smi.
+          Проверь проброс GPU в виртуальную машину и доступ к /sys/bus/pci/devices.
+        success_msg: GPU обнаружена. Для подтверждения работы CUDA выполните вычисление на GPU.
+
+    - name: Проверить наличие инструментов на подготовленном сервере
+      when: gpu_require_runtime | bool
+      ansible.builtin.assert:
+        that:
+          - item.value.ok
+          - item.key != 'nvidia_smi' or ',' in item.value.result
+        fail_msg: "Проверка {{ item.key }} не пройдена. {{ item.value.result }}"
+        quiet: true
+      loop: "{{ gpu_checks | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"

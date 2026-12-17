@@ -1,0 +1,10 @@
+---
+# При false разрешена работа с уже установленным компонентом.
+gpu_install_driver: true
+gpu_install_docker: true
+gpu_install_container_toolkit: true
+
+# Разрешения действуют только при запуске provision.yml.
+gpu_allow_reboot: false
+gpu_allow_docker_restart: false
+gpu_grant_docker_access: false

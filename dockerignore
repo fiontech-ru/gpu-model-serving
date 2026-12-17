@@ -1,0 +1,4 @@
+# Сборщику нужны только эти два файла.
+**
+!Dockerfile
+!docker-entrypoint.sh

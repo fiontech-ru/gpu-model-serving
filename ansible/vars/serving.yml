@@ -1,0 +1,35 @@
+---
+gpu_stack_dir: "{{ ansible_facts.user_dir }}/gpu-model-serving"
+gpu_stack_env:
+  DOCKER_CONTEXT: default
+  COMPOSE_PROJECT_NAME: gpu-model-serving
+  COMPOSE_DISABLE_ENV_FILE: "1"
+  COMPOSE_REMOVE_ORPHANS: "0"
+
+# RepoDigest стендового образа v0.32.0-ubuntu2404.
+gpu_image: vllm/vllm-openai@sha256:ef74f0f30e704546aa671746e1da6b1a25094b0b0914a29d33384dec86f88cac
+gpu_device: "0"
+gpu_start_timeout: 1200
+gpu_expect_unchanged: false
+allow_disruptive_tests: false
+
+# Ревизии для нового развёртывания. Исторические SHA моделей неизвестны.
+gpu_models:
+  generation:
+    model: Qwen/Qwen2.5-0.5B-Instruct
+    revision: 7ae557604adf67be50417f59c2c2f167def9a775
+    runner: generate
+    memory: "0.25"
+    max_len: 1024
+  embedder:
+    model: intfloat/multilingual-e5-small
+    revision: 614241f622f53c4eeff9890bdc4f31cfecc418b3
+    runner: pooling
+    memory: "0.20"
+    max_len: 512
+  reranker:
+    model: BAAI/bge-reranker-v2-m3
+    revision: 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e
+    runner: pooling
+    memory: "0.20"
+    max_len: 512
